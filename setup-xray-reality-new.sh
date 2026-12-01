@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 #
-# setup-xray-reality.sh
+# setup-xray-reality-new.sh
 #
 # Installer / manager for a hardened Xray VLESS + TCP + XTLS-Vision + REALITY
 # server on a Debian/Ubuntu VPS.
 #
-#   bash setup-xray-reality.sh   Install (safe to re-run) and add the `reality` command.
+#   bash setup-xray-reality-new.sh   Install (safe to re-run) and add the `reality` command.
 #   reality                      Interactive management menu.
 #   reality help                 List every subcommand.
 #
@@ -39,7 +39,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 SNI_POOL=(i.ytimg.com s.ytimg.com www.youtube.com)
 FINGERPRINTS="chrome firefox safari ios android edge 360 qq random randomized"
 
-SCRIPT_SOURCE_URL="${SCRIPT_SOURCE_URL:-https://raw.githubusercontent.com/davidbr5264/vless-reality-automated-script/master/setup-xray-reality.sh}"
+SCRIPT_SOURCE_URL="${SCRIPT_SOURCE_URL:-https://raw.githubusercontent.com/davidbr5264/vless-reality-automated-script/master/setup-xray-reality-new.sh}"
 XRAY_INSTALLER_URL="https://raw.githubusercontent.com/XTLS/Xray-install/main/install-release.sh"
 
 REALITY_SHORTCUT="/usr/local/bin/reality"
