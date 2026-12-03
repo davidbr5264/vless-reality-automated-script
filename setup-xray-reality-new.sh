@@ -9,7 +9,7 @@
 #   reality                      Interactive management menu.
 #   reality help                 List every subcommand.
 #
-# Install never asks questions. It picks a live-verified SNI from SNI_POOL,
+# Install never asks questions. It benchmarks SNI_POOL for fastest TLS1.3+H2,
 # port 443 and a random uTLS fingerprint; change them afterwards from
 #   reality  ->  "Reality settings"
 # (or `reality change-sni <domain>`, `change-port <port>`, `change-fingerprint <fp>`).
@@ -62,6 +62,7 @@ UUID=""
 PRIVATE_KEY=""
 PUBLIC_KEY=""
 SHORT_ID=""
+EXTRA_CLIENTS=""
 SSH_PORT=""
 
 CONFIG_CHANGED=0
@@ -145,7 +146,10 @@ ${C_BOLD}reality${C_RESET} control menu usages (subcommands):
   ${C_BLUE}reality change-sni <domain>${C_RESET}    - Change the camouflage domain
   ${C_BLUE}reality change-port <port>${C_RESET}     - Change the listen port
   ${C_BLUE}reality change-fingerprint V${C_RESET}   - Change client uTLS fingerprint
-  ${C_BLUE}reality rotate-uuid${C_RESET}            - New UUID (revokes the old link)
+  ${C_BLUE}reality add-client [name]${C_RESET}      - Add an additional client UUID
+  ${C_BLUE}reality remove-client <target>${C_RESET} - Remove a client by name or UUID
+  ${C_BLUE}reality list-clients${C_RESET}           - List all configured clients & links
+  ${C_BLUE}reality rotate-uuid${C_RESET}            - New primary UUID (revokes primary link)
   ${C_BLUE}reality rotate-all${C_RESET}             - New UUID + keys (revokes ALL)
 
   ${C_BLUE}reality health-check${C_RESET}           - Run the watchdog check now
@@ -171,7 +175,16 @@ valid_domain()  { [[ ${#1} -le 253 && "$1" =~ $DOMAIN_RE && ! "$1" =~ \.[0-9]+$ 
 WEBHOOK_RE='^https?://[A-Za-z0-9._~:/?#@!&*+,;=%-]+$'
 valid_webhook() { [[ "$1" =~ $WEBHOOK_RE ]]; }
 valid_fp()      { [[ " ${FINGERPRINTS} " == *" $1 "* ]]; }
-sni_ok()        { timeout 6 openssl s_client -connect "$1:443" -servername "$1" -tls1_3 </dev/null >/dev/null 2>&1; }
+sni_ok()        {
+  local out
+  out=$(timeout 6 openssl s_client -connect "$1:443" -servername "$1" -tls1_3 -alpn h2 </dev/null 2>/dev/null) || return 1
+  [[ "$out" == *"ALPN protocol: h2"* ]]
+}
+sni_latency_ms() {
+  local sec
+  sec=$(curl -o /dev/null -sS --connect-timeout 4 --max-time 6 --tlsv1.3 -w '%{time_appconnect}' "https://$1" 2>/dev/null) || return 1
+  awk -v s="$sec" 'BEGIN { if (s > 0) printf "%d", s * 1000; else exit 1 }'
+}
 xray_version()  { xray version 2>/dev/null | sed -n 1p || true; }
 port_listening(){ ss -tln 2>/dev/null | awk -v p=":${1}\$" '$4 ~ p {f=1} END {exit !f}'; }
 tcp_connects()  { timeout 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$1" 2>/dev/null; }
@@ -196,21 +209,33 @@ core_update_available() {
   echo "$latest"
 }
 
-# Pick the camouflage domain: the preferred one (SNI_DOMAIN env, else a random
-# pool entry) if it serves TLS1.3, otherwise the first pool entry that does.
+# Pick the camouflage domain: if SNI_DOMAIN is explicitly set, verify it first;
+# otherwise benchmark all SNI_POOL entries for TLS1.3 + HTTP/2 (ALPN h2) and
+# pick the lowest-latency responder.
 choose_sni() {
-  local first="${SNI_DOMAIN:-${SNI_POOL[$((RANDOM % ${#SNI_POOL[@]}))]}}" candidate
-  for candidate in "$first" "${SNI_POOL[@]}"; do
-    if sni_ok "$candidate"; then
-      if [[ "$candidate" != "$first" ]]; then
-        warn "SNI '${first}' failed the live TLS1.3 check; using '${candidate}' instead."
-      fi
-      SNI_DOMAIN="$candidate"
+  local candidate best="" best_ms=999999 ms
+  if [[ -n "$SNI_DOMAIN" ]]; then
+    if sni_ok "$SNI_DOMAIN"; then
       return 0
     fi
+    warn "SNI '${SNI_DOMAIN}' failed the live TLS1.3 + H2 check; selecting fastest valid pool domain instead."
+  fi
+  for candidate in "${SNI_POOL[@]}"; do
+    if sni_ok "$candidate"; then
+      ms=$(sni_latency_ms "$candidate" 2>/dev/null || echo 5000)
+      if (( ms < best_ms )); then
+        best="$candidate"
+        best_ms="$ms"
+      fi
+    fi
   done
-  warn "Could not verify TLS1.3 for any SNI candidate (network issue?). Using '${first}' unverified."
-  SNI_DOMAIN="$first"
+  if [[ -n "$best" ]]; then
+    SNI_DOMAIN="$best"
+    ok "Selected fastest TLS1.3 + H2 SNI: ${SNI_DOMAIN} (~${best_ms}ms TLS handshake)"
+    return 0
+  fi
+  SNI_DOMAIN="${SNI_DOMAIN:-${SNI_POOL[0]}}"
+  warn "Could not verify TLS1.3 + H2 for any SNI candidate (network issue?). Using '${SNI_DOMAIN}' unverified."
 }
 
 # Print a note about UFW rules with this comment tag that are NOT for the given port.
@@ -239,7 +264,7 @@ load_state() {
     while IFS='=' read -r key val || [[ -n "$key" ]]; do
       val="${val%$'\r'}"; val="${val%\"}"; val="${val#\"}"
       case "$key" in
-        SNI_DOMAIN|LISTEN_PORT|FINGERPRINT|UUID|PRIVATE_KEY|PUBLIC_KEY|SHORT_ID|SSH_PORT|ALERT_WEBHOOK)
+        SNI_DOMAIN|LISTEN_PORT|FINGERPRINT|UUID|PRIVATE_KEY|PUBLIC_KEY|SHORT_ID|EXTRA_CLIENTS|SSH_PORT|ALERT_WEBHOOK)
           printf -v "$key" '%s' "$val" ;;
         *) ;;
       esac
@@ -257,6 +282,7 @@ validate_state() {
   valid_fp "$FINGERPRINT"                                      || die "Invalid FINGERPRINT '${FINGERPRINT}'. Valid: ${FINGERPRINTS}"
   [[ "$UUID" =~ ^[0-9A-Fa-f-]*$ ]]                             || die "Invalid UUID in ${STATE_FILE}."
   [[ "$SHORT_ID" =~ ^[0-9A-Fa-f]*$ ]]                          || die "Invalid SHORT_ID in ${STATE_FILE}."
+  [[ "$EXTRA_CLIENTS" =~ ^[A-Za-z0-9_.:-]*$ ]]                || die "Invalid EXTRA_CLIENTS in ${STATE_FILE}."
   [[ "$PRIVATE_KEY" =~ ^[A-Za-z0-9_=-]*$ ]]                    || die "Invalid PRIVATE_KEY in ${STATE_FILE}."
   [[ "$PUBLIC_KEY" =~ ^[A-Za-z0-9_=-]*$ ]]                     || die "Invalid PUBLIC_KEY in ${STATE_FILE}."
   [[ -z "$ALERT_WEBHOOK" ]]  || valid_webhook "$ALERT_WEBHOOK" || die "Invalid alert webhook URL in ${STATE_FILE} (or REALITY_ALERT_WEBHOOK)."
@@ -271,6 +297,7 @@ UUID=${UUID}
 PRIVATE_KEY=${PRIVATE_KEY}
 PUBLIC_KEY=${PUBLIC_KEY}
 SHORT_ID=${SHORT_ID}
+EXTRA_CLIENTS=${EXTRA_CLIENTS}
 SSH_PORT=${SSH_PORT}
 ALERT_WEBHOOK=${ALERT_WEBHOOK}
 EOF
@@ -337,7 +364,9 @@ install_xray_core() {
   local attempt tmp
   tmp=$(mktemp)
   for attempt in 1 2 3; do
-    if curl -fsSL --connect-timeout 10 --max-time 60 "$XRAY_INSTALLER_URL" -o "$tmp" && bash "$tmp" install; then
+    if curl -fsSL --connect-timeout 10 --max-time 60 "$XRAY_INSTALLER_URL" -o "$tmp" \
+       && grep -q 'install-release' "$tmp" \
+       && bash "$tmp" install; then
       rm -f "$tmp"
       ensure_xray_log_permissions
       return 0
@@ -377,9 +406,17 @@ write_config() {
   local tmp test_out
   tmp=$(mktemp "${XRAY_CONFIG_DIR}/.config.XXXXXX.json")
 
+  local clients_json
+  clients_json=$(jq -nc --arg uuid "$UUID" --arg extra "$EXTRA_CLIENTS" '
+    [{ id: $uuid, flow: "xtls-rprx-vision", email: "client1" }] +
+    (if $extra == "" then [] else
+      ($extra | split(".") | map(select(length > 0) | split(":") | { id: .[1], flow: "xtls-rprx-vision", email: .[0] }))
+    end)
+  ')
+
   if ! jq -n \
     --argjson port "$LISTEN_PORT" \
-    --arg uuid "$UUID" \
+    --argjson clients "$clients_json" \
     --arg sni "$SNI_DOMAIN" \
     --arg pk "$PRIVATE_KEY" \
     --arg sid "$SHORT_ID" \
@@ -391,7 +428,7 @@ write_config() {
         port: $port,
         protocol: "vless",
         settings: {
-          clients: [{ id: $uuid, flow: "xtls-rprx-vision", email: "client1" }],
+          clients: $clients,
           decryption: "none"
         },
         streamSettings: {
@@ -409,16 +446,23 @@ write_config() {
         sniffing: { enabled: true, destOverride: ["tls"] }
       }],
       outbounds: [
-        { protocol: "freedom", tag: "direct", settings: { domainStrategy: "UseIP" } },
+        { protocol: "freedom", tag: "direct", settings: { targetStrategy: "UseIP" } },
         { protocol: "blackhole", tag: "block", settings: { response: { type: "none" } } }
       ],
       routing: {
         domainStrategy: "IPIfNonMatch",
-        rules: [{
-          type: "field",
-          ip: ["169.254.169.254/32", "169.254.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8", "fe80::/10"],
-          outboundTag: "block"
-        }]
+        rules: [
+          {
+            type: "field",
+            protocol: ["bittorrent"],
+            outboundTag: "block"
+          },
+          {
+            type: "field",
+            ip: ["169.254.169.254/32", "169.254.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8", "fe80::/10"],
+            outboundTag: "block"
+          }
+        ]
       }
     }' > "$tmp"; then
     rm -f "$tmp"
@@ -536,20 +580,38 @@ alert_on_transition() {
 # ---------------------------------------------------------------------------
 # Client link / QR
 # ---------------------------------------------------------------------------
-get_public_ip() {
-  local args ip
-  for args in "-4 https://ifconfig.me" "-4 https://api.ipify.org" "-4 https://icanhazip.com" \
-              "-6 https://api64.ipify.org" "-6 https://icanhazip.com"; do
-    # shellcheck disable=SC2086
-    ip=$(curl -fsSL --max-time 4 $args 2>/dev/null | tr -d '[:space:]') || ip=""
-    if [[ -n "$ip" ]]; then echo "$ip"; return 0; fi
+get_public_ipv4() {
+  local url ip
+  for url in "https://ifconfig.me" "https://api.ipify.org" "https://icanhazip.com"; do
+    ip=$(curl -4 -fsSL --max-time 4 "$url" 2>/dev/null | tr -d '[:space:]') || ip=""
+    if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "$ip"; return 0; fi
   done
   return 1
 }
 
+get_public_ipv6() {
+  local url ip
+  for url in "https://api64.ipify.org" "https://icanhazip.com"; do
+    ip=$(curl -6 -fsSL --max-time 4 "$url" 2>/dev/null | tr -d '[:space:]') || ip=""
+    if [[ "$ip" == *:* ]]; then echo "$ip"; return 0; fi
+  done
+  return 1
+}
+
+build_vless_link() {
+  local uuid="$1" host_ip="$2" label="${3:-xray-reality-$(hostname)}" host_part
+  host_part="$host_ip"
+  if [[ "$host_ip" == *:* ]]; then host_part="[${host_ip}]"; fi
+  echo "vless://${uuid}@${host_part}:${LISTEN_PORT}?type=tcp&security=reality&pbk=${PUBLIC_KEY}&fp=${FINGERPRINT}&sni=${SNI_DOMAIN}&sid=${SHORT_ID}&flow=xtls-rprx-vision&spx=%2F#${label}"
+}
+
 output_client_info() {
-  local ip link host_part previous png="${CLIENT_INFO_FILE%.txt}-qr.png"
-  if ! ip=$(get_public_ip); then
+  local ipv4 ipv6 ip link link_v6="" previous png="${CLIENT_INFO_FILE%.txt}-qr.png"
+  ipv4=$(get_public_ipv4 || true)
+  ipv6=$(get_public_ipv6 || true)
+  ip="${ipv4:-${ipv6:-}}"
+
+  if [[ -z "$ip" ]]; then
     warn "Could not determine the server's public IP; substitute it into the link below."
     ip="YOUR_SERVER_IP"
   elif [[ -f "$CLIENT_INFO_FILE" ]]; then
@@ -559,14 +621,16 @@ output_client_info() {
     fi
   fi
 
-  host_part="$ip"
-  if [[ "$ip" == *:* ]]; then host_part="[${ip}]"; fi
-  link="vless://${UUID}@${host_part}:${LISTEN_PORT}?type=tcp&security=reality&pbk=${PUBLIC_KEY}&fp=${FINGERPRINT}&sni=${SNI_DOMAIN}&sid=${SHORT_ID}&flow=xtls-rprx-vision&spx=%2F#xray-reality-$(hostname)"
+  link=$(build_vless_link "$UUID" "$ip")
+  if [[ -n "$ipv4" && -n "$ipv6" ]]; then
+    link_v6=$(build_vless_link "$UUID" "$ipv6" "xray-reality-$(hostname)-v6")
+  fi
 
   atomic_write "$CLIENT_INFO_FILE" 600 <<EOF
 ================= Xray VLESS-TCP-XTLS-Vision-REALITY =================
 Server IP     : ${ip}
-Port          : ${LISTEN_PORT}
+${ipv6:+Server IPv6   : ${ipv6}
+}Port          : ${LISTEN_PORT}
 UUID          : ${UUID}
 Flow          : xtls-rprx-vision
 Security      : reality
@@ -577,7 +641,10 @@ Fingerprint   : ${FINGERPRINT}
 
 Client import link:
 ${link}
-========================================================================
+${link_v6:+
+Client import link (IPv6):
+${link_v6}
+}========================================================================
 Keep this file private: anyone holding this link can use your server.
 EOF
 
@@ -598,6 +665,11 @@ EOF
   echo ""
   echo "Client link (import into v2rayN / NekoBox / Shadowrocket / etc.):"
   echo "${link}"
+  if [[ -n "$link_v6" ]]; then
+    echo ""
+    echo "Client link (IPv6):"
+    echo "${link_v6}"
+  fi
   echo ""
   echo "QR code:"
   if command -v qrencode >/dev/null 2>&1; then
@@ -982,6 +1054,91 @@ cmd_health_check() {
 }
 
 # ---- credentials / settings changes ---------------------------------------
+cmd_add_client() {
+  require_install
+  local name="${1:-}" new_uuid ip entry
+  if [[ -z "$name" ]]; then
+    name="client-$(( $(tr '.' '\n' <<< "$EXTRA_CLIENTS" | grep -c ':' || true) + 2 ))"
+  fi
+  [[ "$name" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || die "Client name must be 1-32 alphanumeric characters, hyphens, or underscores."
+  if [[ "$name" == "client1" ]] || [[ ".${EXTRA_CLIENTS}." == *".${name}:"* ]]; then
+    die "A client named '${name}' already exists."
+  fi
+  new_uuid=$(xray uuid) || die "'xray uuid' failed to run."
+  [[ -n "$new_uuid" ]] || die "Failed to generate UUID."
+
+  step "add-client" "Adding client '${name}' (${new_uuid})"
+  backup_current_state
+  entry="${name}:${new_uuid}"
+  if [[ -z "$EXTRA_CLIENTS" ]]; then
+    EXTRA_CLIENTS="$entry"
+  else
+    EXTRA_CLIENTS="${EXTRA_CLIENTS}.${entry}"
+  fi
+  write_config
+  save_state
+  service_action restart --enable
+
+  ip=$(get_public_ipv4 || get_public_ipv6 || echo "YOUR_SERVER_IP")
+  echo ""
+  ok "Client '${name}' added. Import link:"
+  build_vless_link "$new_uuid" "$ip" "xray-reality-$(hostname)-${name}"
+}
+
+cmd_remove_client() {
+  require_install
+  local target="${1:-}" updated="" item cname cuuid found=0
+  [[ -n "$target" ]] || die "Usage: reality remove-client <name|uuid>"
+  [[ "$target" != "client1" && "$target" != "$UUID" ]] || die "Cannot remove primary client ('client1'). Use 'reality rotate-uuid' to replace its UUID."
+  [[ -n "$EXTRA_CLIENTS" ]] || die "No additional clients are configured."
+
+  IFS='.' read -ra items <<< "$EXTRA_CLIENTS"
+  for item in "${items[@]}"; do
+    [[ -n "$item" ]] || continue
+    cname="${item%%:*}"
+    cuuid="${item#*:}"
+    if [[ "$cname" == "$target" || "$cuuid" == "$target" ]]; then
+      found=1
+    else
+      updated="${updated:+${updated}.}${item}"
+    fi
+  done
+  [[ "$found" -eq 1 ]] || die "No additional client matched '${target}'. Run 'reality list-clients' to see active clients."
+
+  step "remove-client" "Removing client '${target}'"
+  backup_current_state
+  EXTRA_CLIENTS="$updated"
+  write_config
+  save_state
+  service_action restart --enable
+  ok "Client '${target}' removed and revoked."
+}
+
+cmd_list_clients() {
+  require_install
+  local ip item cname cuuid
+  ip=$(get_public_ipv4 || get_public_ipv6 || echo "YOUR_SERVER_IP")
+  echo "=== Configured REALITY Clients ==="
+  echo ""
+  echo "1. client1 (primary)"
+  echo "   UUID : ${UUID}"
+  echo "   Link : $(build_vless_link "$UUID" "$ip")"
+  if [[ -n "$EXTRA_CLIENTS" ]]; then
+    local idx=2
+    IFS='.' read -ra items <<< "$EXTRA_CLIENTS"
+    for item in "${items[@]}"; do
+      [[ -n "$item" ]] || continue
+      cname="${item%%:*}"
+      cuuid="${item#*:}"
+      echo ""
+      echo "${idx}. ${cname}"
+      echo "   UUID : ${cuuid}"
+      echo "   Link : $(build_vless_link "$cuuid" "$ip" "xray-reality-$(hostname)-${cname}")"
+      idx=$((idx + 1))
+    done
+  fi
+}
+
 cmd_rotate_uuid() {
   require_install
   step "rotate-uuid" "Rotating UUID + short ID (REALITY keypair unchanged)"
@@ -1324,10 +1481,10 @@ ExecStart=/sbin/shutdown -r now "Scheduled daily reboot"
 EOF
   atomic_write /etc/systemd/system/daily-reboot.timer 644 <<'EOF'
 [Unit]
-Description=Daily reboot at midnight
+Description=Daily reboot at 04:00
 
 [Timer]
-OnCalendar=*-*-* 00:00:00
+OnCalendar=*-*-* 04:00:00
 RandomizedDelaySec=1800
 Persistent=true
 
@@ -1492,7 +1649,7 @@ cmd_install() {
   step "8/10" "Enabling BBR, kernel hardening, NTP and log limits"
   install_kernel_and_logging
 
-  step "9/10" "Setting up daily reboot at midnight"
+  step "9/10" "Setting up daily reboot at 04:00"
   install_daily_reboot
 
   step "10/10" "Installing the 'reality' command, watchdog and login summary"
@@ -1502,7 +1659,7 @@ cmd_install() {
   save_state
   output_client_info
   echo ""
-  echo "Setup complete. Server will reboot daily at ~00:00 (+/-30min jitter, server local time)."
+  echo "Setup complete. Server will reboot daily at ~04:00 (+/-30min jitter, server local time)."
   echo "Check timezone with: timedatectl   (change with: timedatectl set-timezone <Region/City>)"
   echo "Cancel the daily reboot with: systemctl disable --now daily-reboot.timer"
   echo "Xray-core is not updated automatically; run 'reality update-core' when you want to."
@@ -1588,22 +1745,37 @@ menu_reality() {
     menu_row 1 "Change SNI (camouflage domain)"
     menu_row 2 "Change port"
     menu_row 3 "Change client fingerprint"
-    menu_row 4 "Rotate UUID (revoke the current client link)"
-    menu_row 5 "Rotate ALL credentials (UUID + keys)"
+    menu_row 4 "List all clients & links"
+    menu_row 5 "Add a new client UUID"
+    menu_row 6 "Remove a client UUID"
+    menu_row 7 "Rotate primary UUID (revoke primary client link)"
+    menu_row 8 "Rotate ALL credentials (UUID + keys)"
     menu_row 0 "Back to main menu"
     echo ""
     choice=""
-    read -r -p "Please enter your selection [0-5]: " choice || return 0
+    read -r -p "Please enter your selection [0-8]: " choice || return 0
     case "$choice" in
       0) return 0 ;;
       1) menu_change_sni; menu_pause ;;
       2) menu_change_port; menu_pause ;;
       3) menu_change_fingerprint; menu_pause ;;
-      4)
-        if confirm_action "Rotate the UUID? The current client link stops working. [y/N]" "yn"; then menu_run --rotate-uuid; fi
+      4) menu_run --list-clients; menu_pause ;;
+      5)
+        local cname=""
+        read -r -p "Client name (letters/digits/-/_; empty for auto): " cname || true
+        menu_run --add-client "$cname"
         menu_pause ;;
-      5) menu_run --rotate-all; menu_pause ;;
-      *) warn "Please enter a number between 0 and 5."; sleep 1 ;;
+      6)
+        menu_run --list-clients
+        local rtarget=""
+        read -r -p "Client name or UUID to remove (empty to cancel): " rtarget || true
+        if [[ -n "$rtarget" ]]; then menu_run --remove-client "$rtarget"; fi
+        menu_pause ;;
+      7)
+        if confirm_action "Rotate the primary UUID? The primary client link stops working. [y/N]" "yn"; then menu_run --rotate-uuid; fi
+        menu_pause ;;
+      8) menu_run --rotate-all; menu_pause ;;
+      *) warn "Please enter a number between 0 and 8."; sleep 1 ;;
     esac
   done
 }
@@ -1754,7 +1926,7 @@ fi
 # Validate command early before locking or running pre-flight checks.
 case "$CMD" in
   install|menu|start|stop|restart|enable|disable|logs|update|update-core|uninstall|\
-  rotate-uuid|rotate-all|change-sni|change-fingerprint|change-port|show|\
+  add-client|remove-client|list-clients|rotate-uuid|rotate-all|change-sni|change-fingerprint|change-port|show|\
   backup|list-backups|restore|status|health-check|set-webhook|send-alert) ;;
   *) err "Unknown argument '${ARGS[0]}'."; usage >&2; exit 1 ;;
 esac
@@ -1787,7 +1959,7 @@ case "$CMD" in install|uninstall|send-alert|menu) ;; *)
 esac
 
 case "$CMD" in
-  rotate-uuid|rotate-all|change-sni|change-port|restore)
+  add-client|remove-client|rotate-uuid|rotate-all|change-sni|change-port|restore)
     for _dep in jq openssl; do
       command -v "$_dep" >/dev/null 2>&1 || die "Required tool '${_dep}' is missing." "Reinstall it with: apt-get install -y ${_dep}"
     done ;;
@@ -1811,6 +1983,9 @@ case "$CMD" in
   update)             cmd_update ;;
   update-core)        cmd_update_core ;;
   uninstall)          cmd_uninstall ;;
+  add-client)         cmd_add_client "$ARG" ;;
+  remove-client)      cmd_remove_client "$ARG" ;;
+  list-clients)       cmd_list_clients ;;
   rotate-uuid)        cmd_rotate_uuid ;;
   rotate-all)         cmd_rotate_all ;;
   change-sni)         cmd_change_sni "$ARG" ;;
