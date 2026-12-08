@@ -422,7 +422,10 @@ write_config() {
     --arg sid "$SHORT_ID" \
     '{
       log: { loglevel: "warning", access: "none", error: "/var/log/xray/error.log" },
-      dns: { servers: ["https://1.1.1.1/dns-query", "https://9.9.9.9/dns-query"] },
+      dns: {
+        servers: ["https://1.1.1.1/dns-query", "https://9.9.9.9/dns-query"],
+        enableParallelQuery: true
+      },
       inbounds: [{
         listen: "::",
         port: $port,
@@ -440,13 +443,20 @@ write_config() {
             xver: 0,
             serverNames: [$sni],
             privateKey: $pk,
-            shortIds: [$sid]
+            shortIds: [$sid],
+            maxTimeDiff: 60000
           }
         },
-        sniffing: { enabled: true, destOverride: ["tls"] }
+        sniffing: { enabled: true, destOverride: ["tls"], routeOnly: true }
       }],
       outbounds: [
-        { protocol: "freedom", tag: "direct", settings: { targetStrategy: "UseIP" } },
+        {
+          protocol: "freedom",
+          tag: "direct",
+          streamSettings: {
+            sockopt: { domainStrategy: "UseIP" }
+          }
+        },
         { protocol: "blackhole", tag: "block", settings: { response: { type: "none" } } }
       ],
       routing: {
