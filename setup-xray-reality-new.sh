@@ -23,6 +23,8 @@
 #   LISTEN_PORT            Xray listen port          (default: 443)
 #   FINGERPRINT            uTLS fingerprint          (default: random)
 #   REALITY_ALERT_WEBHOOK  webhook URL for critical alerts
+#   REALITY_APT_UPGRADE=1  also run apt upgrade/autoremove on a re-run (a first
+#                          install always does; re-runs only add missing packages)
 #   SCRIPT_SOURCE_URL      where `reality update` downloads this script from
 #
 # Every config change backs up the previous config + client info to
@@ -67,6 +69,7 @@ SSH_PORT=""
 
 CONFIG_CHANGED=0
 OVERRIDE_CONF_CHANGED=0
+LAST_WRITE_CHANGED=0   # set by atomic_write: 1 if the target's content actually changed
 
 # ---------------------------------------------------------------------------
 # Output & general helpers
@@ -85,8 +88,8 @@ fi
 
 step() { echo ""; echo "${C_BOLD}=== [$1] $2 ===${C_RESET}"; }
 ok()   { echo "  ${C_GREEN}OK:${C_RESET} $1"; }
-warn() { echo "  ${E_YELLOW}WARNING:${C_RESET} $1" >&2; }
-err()  { echo "  ${E_RED}ERROR:${C_RESET} $1" >&2; }
+warn() { echo "  ${E_YELLOW}WARNING:${E_RESET} $1" >&2; }
+err()  { echo "  ${E_RED}ERROR:${E_RESET} $1" >&2; }
 # die "message" ["hint line" ...]  -- print an error plus optional hints, exit 1.
 die() {
   err "$1"; shift
@@ -105,6 +108,15 @@ atomic_write() {
     return 1
   fi
   if [[ -n "$owner" ]]; then chown "$owner" "$tmp" 2>/dev/null || true; fi
+  if [[ -f "$target" ]] && cmp -s "$tmp" "$target"; then
+    # Identical content: keep the existing file (and its mtime), just re-assert mode/owner.
+    LAST_WRITE_CHANGED=0
+    rm -f "$tmp"
+    chmod "$mode" "$target" 2>/dev/null || true
+    if [[ -n "$owner" ]]; then chown "$owner" "$target" 2>/dev/null || true; fi
+    return 0
+  fi
+  LAST_WRITE_CHANGED=1
   mv -f "$tmp" "$target" || { rm -f "$tmp"; return 1; }
 }
 
@@ -180,15 +192,22 @@ sni_ok()        {
   out=$(timeout 6 openssl s_client -connect "$1:443" -servername "$1" -tls1_3 -alpn h2 </dev/null 2>/dev/null) || return 1
   [[ "$out" == *"ALPN protocol: h2"* ]]
 }
+# Best of 3 TLS-handshake timings (a single sample is too noisy to rank hosts by).
 sni_latency_ms() {
-  local sec
-  sec=$(curl -o /dev/null -sS --connect-timeout 4 --max-time 6 --tlsv1.3 -w '%{time_appconnect}' "https://$1" 2>/dev/null) || return 1
-  awk -v s="$sec" 'BEGIN { if (s > 0) printf "%d", s * 1000; else exit 1 }'
+  local i sec ms best=""
+  for i in 1 2 3; do
+    sec=$(curl -o /dev/null -sS --connect-timeout 4 --max-time 6 --tlsv1.3 -w '%{time_appconnect}' "https://$1" 2>/dev/null) || continue
+    ms=$(awk -v s="$sec" 'BEGIN { if (s > 0) printf "%d", s * 1000; else exit 1 }') || continue
+    if [[ -z "$best" ]] || (( ms < best )); then best="$ms"; fi
+  done
+  [[ -n "$best" ]] || return 1
+  echo "$best"
 }
 xray_version()  { xray version 2>/dev/null | sed -n 1p || true; }
 port_listening(){ ss -tln 2>/dev/null | awk -v p=":${1}\$" '$4 ~ p {f=1} END {exit !f}'; }
 tcp_connects()  { timeout 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$1" 2>/dev/null; }
 ufw_active()    { [[ "$(ufw status 2>/dev/null)" == *"Status: active"* ]]; }
+pkg_installed() { [[ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null)" == "install ok installed" ]]; }
 
 # NOTIFY-ONLY: at most once a day, remember the latest Xray-core release tag so the
 # health check, status and menu can say "an update exists". Nothing is downloaded
@@ -220,15 +239,27 @@ choose_sni() {
     fi
     warn "SNI '${SNI_DOMAIN}' failed the live TLS1.3 + H2 check; selecting fastest valid pool domain instead."
   fi
+  # Probe every candidate concurrently; each writes its latency to its own file.
+  local tmpd
+  tmpd=$(mktemp -d)
   for candidate in "${SNI_POOL[@]}"; do
-    if sni_ok "$candidate"; then
-      ms=$(sni_latency_ms "$candidate" 2>/dev/null || echo 5000)
-      if (( ms < best_ms )); then
-        best="$candidate"
-        best_ms="$ms"
+    (
+      if sni_ok "$candidate"; then
+        sni_latency_ms "$candidate" > "${tmpd}/${candidate}" 2>/dev/null || echo 5000 > "${tmpd}/${candidate}"
       fi
+    ) &
+  done
+  wait
+  for candidate in "${SNI_POOL[@]}"; do
+    [[ -s "${tmpd}/${candidate}" ]] || continue
+    ms=$(<"${tmpd}/${candidate}")
+    [[ "$ms" =~ ^[0-9]+$ ]] || continue
+    if (( ms < best_ms )); then
+      best="$candidate"
+      best_ms="$ms"
     fi
   done
+  rm -rf "$tmpd"
   if [[ -n "$best" ]]; then
     SNI_DOMAIN="$best"
     ok "Selected fastest TLS1.3 + H2 SNI: ${SNI_DOMAIN} (~${best_ms}ms TLS handshake)"
@@ -241,9 +272,9 @@ choose_sni() {
 # Print a note about UFW rules with this comment tag that are NOT for the given port.
 # (Digit-boundary match, so a stale 2222 rule isn't hidden by a current 22.)
 note_stale_ufw() {
-  local tag="$1" port="$2" stale
+  local tag="$1" port="$2" stale port_re="${2//,/|}"
   command -v ufw >/dev/null 2>&1 || return 0
-  stale=$(ufw status numbered 2>/dev/null | grep "$tag" | grep -vE "(^|[^0-9])${port}/tcp" || true)
+  stale=$(ufw status numbered 2>/dev/null | grep "$tag" | grep -vE "(^|[^0-9])(${port_re})/tcp" || true)
   if [[ -n "$stale" ]]; then
     echo "NOTE: UFW rule(s) tagged '${tag}' for a port other than the current one (${port}):"
     echo "$stale" | sed 's/^/  /'
@@ -259,9 +290,11 @@ note_stale_ufw() {
 # restored from one) cannot execute commands as root. Both the current
 # KEY=value and the older KEY="value" formats are accepted.
 load_state() {
-  local key val
+  local line key val
   if [[ -f "$STATE_FILE" ]]; then
-    while IFS='=' read -r key val || [[ -n "$key" ]]; do
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ "$line" == *=* ]] || continue
+      key="${line%%=*}"; val="${line#*=}"
       val="${val%$'\r'}"; val="${val%\"}"; val="${val#\"}"
       case "$key" in
         SNI_DOMAIN|LISTEN_PORT|FINGERPRINT|UUID|PRIVATE_KEY|PUBLIC_KEY|SHORT_ID|EXTRA_CLIENTS|SSH_PORT|ALERT_WEBHOOK)
@@ -278,7 +311,10 @@ load_state() {
 validate_state() {
   [[ -z "$SNI_DOMAIN" ]]     || valid_domain "$SNI_DOMAIN"     || die "Invalid SNI_DOMAIN '${SNI_DOMAIN}' (expected a plain hostname such as i.ytimg.com)."
   valid_port "$LISTEN_PORT"                                    || die "Invalid LISTEN_PORT '${LISTEN_PORT}' (expected 1-65535)."
-  [[ -z "$SSH_PORT" ]]       || valid_port "$SSH_PORT"         || die "Invalid SSH_PORT '${SSH_PORT}' in ${STATE_FILE}."
+  if [[ -n "$SSH_PORT" ]]; then
+    local _p
+    for _p in ${SSH_PORT//,/ }; do valid_port "$_p" || die "Invalid SSH_PORT '${SSH_PORT}' in ${STATE_FILE}."; done
+  fi
   valid_fp "$FINGERPRINT"                                      || die "Invalid FINGERPRINT '${FINGERPRINT}'. Valid: ${FINGERPRINTS}"
   [[ "$UUID" =~ ^[0-9A-Fa-f-]*$ ]]                             || die "Invalid UUID in ${STATE_FILE}."
   [[ "$SHORT_ID" =~ ^[0-9A-Fa-f]*$ ]]                          || die "Invalid SHORT_ID in ${STATE_FILE}."
@@ -309,9 +345,28 @@ require_install() {
   fi
 }
 
+# True if the newest snapshot already matches the live config and state file.
+backup_is_current() {
+  local dir="$1"
+  cmp -s "$CONFIG_FILE" "${dir}/config.json" 2>/dev/null || return 1
+  if [[ -f "$STATE_FILE" ]]; then
+    cmp -s "$STATE_FILE" "${dir}/state" 2>/dev/null || return 1
+  elif [[ -f "${dir}/state" ]]; then
+    return 1
+  fi
+  return 0
+}
+
 backup_current_state() {
   [[ -f "$CONFIG_FILE" ]] || return 0
-  local base="${BACKUP_ROOT}/$(date +%Y%m%d-%H%M%S)" dir
+  local base dir latest
+  # Callers often snapshot before AND inside write_config; don't burn two of the 15 slots on one change.
+  latest=$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort | tail -n1 || true)
+  if [[ -n "$latest" ]] && backup_is_current "$latest"; then
+    echo "Config and state already match the latest backup ($(basename "$latest")); not duplicating."
+    return 0
+  fi
+  base="${BACKUP_ROOT}/$(date +%Y%m%d-%H%M%S)"
   dir="$base"
   if [[ -e "$dir" ]]; then dir="${base}-$$"; fi
   mkdir -p "$dir"
@@ -325,10 +380,15 @@ backup_current_state() {
   find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d | sort | head -n -15 | xargs -r rm -rf
 }
 
-generate_uuid_and_shortid() {
+generate_uuid() {
   UUID=$(xray uuid) || die "'xray uuid' failed to run."
+  [[ -n "$UUID" ]] || die "Failed to generate a UUID."
+}
+
+generate_uuid_and_shortid() {
+  generate_uuid
   SHORT_ID=$(openssl rand -hex 8)
-  [[ -n "$UUID" && -n "$SHORT_ID" ]] || die "Failed to generate UUID or short ID."
+  [[ -n "$SHORT_ID" ]] || die "Failed to generate a short ID."
 }
 
 # Handles both `xray x25519` output formats:
@@ -403,7 +463,9 @@ record_config_checksum() {
 # against Xray's own schema, and atomically replace the live file.
 write_config() {
   ensure_xray_config_permissions
-  local tmp test_out
+  local tmp test_out listen="::"
+  # Hosts booted with ipv6.disable=1 cannot bind "::"; fall back to IPv4 there.
+  [[ -e /proc/net/if_inet6 ]] || listen="0.0.0.0"
   tmp=$(mktemp "${XRAY_CONFIG_DIR}/.config.XXXXXX.json")
 
   local clients_json
@@ -418,16 +480,17 @@ write_config() {
     --argjson port "$LISTEN_PORT" \
     --argjson clients "$clients_json" \
     --arg sni "$SNI_DOMAIN" \
+    --arg listen "$listen" \
     --arg pk "$PRIVATE_KEY" \
     --arg sid "$SHORT_ID" \
     '{
       log: { loglevel: "warning", access: "none", error: "/var/log/xray/error.log" },
       dns: {
-        servers: ["https://1.1.1.1/dns-query", "https://9.9.9.9/dns-query"],
+        servers: ["https+local://1.1.1.1/dns-query", "https+local://9.9.9.9/dns-query"],
         enableParallelQuery: true
       },
       inbounds: [{
-        listen: "::",
+        listen: $listen,
         port: $port,
         protocol: "vless",
         settings: {
@@ -469,7 +532,7 @@ write_config() {
           },
           {
             type: "field",
-            ip: ["169.254.169.254/32", "169.254.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8", "fe80::/10"],
+            ip: ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8"],
             outboundTag: "block"
           }
         ]
@@ -519,6 +582,17 @@ verify_handshake() {
   ok "Handshake check passed: port listening, TCP connects, TLS handshake completes."
 }
 
+# Wait (up to ~10s) for xray to listen; bail out early if systemd marks the unit failed.
+wait_for_listen() {
+  local i
+  for ((i = 0; i < 20; i++)); do
+    port_listening "$LISTEN_PORT" && return 0
+    systemctl is-failed --quiet "$SERVICE_NAME" 2>/dev/null && return 1
+    sleep 0.5
+  done
+  return 1
+}
+
 # Unified service start/restart helper. Pass --enable during installs/config changes.
 service_action() {
   local action="$1" enable="${2:-}" result
@@ -528,7 +602,7 @@ service_action() {
     systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || true
   fi
   systemctl "$action" "$SERVICE_NAME" || true
-  sleep 1
+  wait_for_listen || true
   if ! systemctl is-active --quiet "$SERVICE_NAME"; then
     result=$(systemctl show -p Result --value "$SERVICE_NAME" 2>/dev/null || echo unknown)
     die "xray service failed to ${action} (result: ${result}). Check: journalctl -u xray -e"
@@ -612,13 +686,19 @@ build_vless_link() {
   local uuid="$1" host_ip="$2" label="${3:-xray-reality-$(hostname)}" host_part
   host_part="$host_ip"
   if [[ "$host_ip" == *:* ]]; then host_part="[${host_ip}]"; fi
-  echo "vless://${uuid}@${host_part}:${LISTEN_PORT}?type=tcp&security=reality&pbk=${PUBLIC_KEY}&fp=${FINGERPRINT}&sni=${SNI_DOMAIN}&sid=${SHORT_ID}&flow=xtls-rprx-vision&spx=%2F#${label}"
+  echo "vless://${uuid}@${host_part}:${LISTEN_PORT}?encryption=none&type=tcp&security=reality&pbk=${PUBLIC_KEY}&fp=${FINGERPRINT}&sni=${SNI_DOMAIN}&sid=${SHORT_ID}&flow=xtls-rprx-vision&spx=%2F#${label}"
 }
 
 output_client_info() {
   local ipv4 ipv6 ip link link_v6="" previous png="${CLIENT_INFO_FILE%.txt}-qr.png"
+  local v6tmp v6pid
+  v6tmp=$(mktemp)
+  get_public_ipv6 > "$v6tmp" 2>/dev/null &
+  v6pid=$!
   ipv4=$(get_public_ipv4 || true)
-  ipv6=$(get_public_ipv6 || true)
+  wait "$v6pid" || true
+  ipv6=$(<"$v6tmp")
+  rm -f "$v6tmp"
   ip="${ipv4:-${ipv6:-}}"
 
   if [[ -z "$ip" ]]; then
@@ -777,7 +857,7 @@ cmd_update() {
     rm -f "$tmp"
     die "Could not download ${SCRIPT_SOURCE_URL} (network issue, or a wrong SCRIPT_SOURCE_URL?)."
   fi
-  if ! bash -n "$tmp" 2>/dev/null || ! head -n1 "$tmp" | grep -q '^#!.*bash' || ! grep -q 'setup-xray-reality' "$tmp"; then
+  if ! bash -n "$tmp" 2>/dev/null || [[ "$(head -n1 "$tmp")" != '#!'*bash* ]] || ! grep -q 'setup-xray-reality' "$tmp"; then
     rm -f "$tmp"
     die "The downloaded file doesn't look like a valid copy of this script -- not installing it."
   fi
@@ -898,6 +978,7 @@ cmd_list_backups() {
 cmd_restore() {
   local ts="$1" dir test_out port
   [[ -n "$ts" ]] || die "restore requires a timestamp. See: reality list-backups"
+  [[ "$ts" =~ ^[0-9]{8}-[0-9]{6}(-[0-9]+)?$ ]] || die "'${ts}' is not a backup timestamp." "See: reality list-backups"
   dir="${BACKUP_ROOT}/${ts}"
   [[ -d "$dir" ]] || die "No backup found at ${dir}." "Run 'reality list-backups' to see available timestamps."
   [[ -f "${dir}/config.json" ]] || die "${dir} doesn't contain a config.json -- can't restore from it."
@@ -926,6 +1007,7 @@ cmd_restore() {
   fi
 
   load_state
+  validate_state
   service_action restart --enable
   echo ""
   echo "Restored from ${ts}. Run 'reality show' to reprint the restored client link."
@@ -964,7 +1046,7 @@ cmd_status() {
   row "Fingerprint"                "${FINGERPRINT}"
   row "Congestion control"         "${cc}$([[ "$cc" != bbr ]] && echo ' (expected bbr)' || true)"
   if [[ -n "$iface" ]]; then
-    row "qdisc (${iface})"         "${qdisc:-unknown}$([[ "$qdisc" != fq ]] && echo ' (expected fq)' || true)"
+    row "qdisc (${iface})"         "${qdisc:-unknown}$([[ "$qdisc" != fq && "$qdisc" != mq ]] && echo ' (expected fq)' || true)"
   fi
   row "UFW"                        "$(ufw_active && echo active || echo 'NOT active')"
   row "fail2ban sshd jail"         "$f2b"
@@ -1040,7 +1122,19 @@ cmd_health_check() {
     "health-check: system clock is not NTP-synchronized (REALITY is timestamp-sensitive). See: timedatectl status" \
     "clock is NTP-synchronized again"
 
-  if [[ -n "$SNI_DOMAIN" ]] && ! sni_ok "$SNI_DOMAIN"; then sni_bad=1; fi
+  # A single failed probe is usually a network blip; alert only after two consecutive failures.
+  local sni_fail_file="${XRAY_CONFIG_DIR}/.sni-fails" sni_fails=0
+  if [[ -n "$SNI_DOMAIN" ]]; then
+    if sni_ok "$SNI_DOMAIN"; then
+      rm -f "$sni_fail_file"
+    else
+      sni_fails=$(cat "$sni_fail_file" 2>/dev/null || echo 0)
+      [[ "$sni_fails" =~ ^[0-9]+$ ]] || sni_fails=0
+      sni_fails=$((sni_fails + 1))
+      echo "$sni_fails" > "$sni_fail_file"
+      if (( sni_fails >= 2 )); then sni_bad=1; fi
+    fi
+  fi
   alert_on_transition sni-broken "$sni_bad" \
     "health-check: REALITY camouflage target ${SNI_DOMAIN} no longer serves TLS1.3 on port 443. Pick another: reality change-sni <domain>" \
     "SNI target ${SNI_DOMAIN} is serving TLS1.3 again"
@@ -1068,7 +1162,9 @@ cmd_add_client() {
   require_install
   local name="${1:-}" new_uuid ip entry
   if [[ -z "$name" ]]; then
-    name="client-$(( $(tr '.' '\n' <<< "$EXTRA_CLIENTS" | grep -c ':' || true) + 2 ))"
+    local n=2
+    while [[ ".${EXTRA_CLIENTS}." == *".client-${n}:"* ]]; do n=$((n + 1)); done
+    name="client-${n}"
   fi
   [[ "$name" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || die "Client name must be 1-32 alphanumeric characters, hyphens, or underscores."
   if [[ "$name" == "client1" ]] || [[ ".${EXTRA_CLIENTS}." == *".${name}:"* ]]; then
@@ -1151,13 +1247,14 @@ cmd_list_clients() {
 
 cmd_rotate_uuid() {
   require_install
-  step "rotate-uuid" "Rotating UUID + short ID (REALITY keypair unchanged)"
+  step "rotate-uuid" "Rotating the primary UUID (short ID and REALITY keypair unchanged)"
   backup_current_state
-  generate_uuid_and_shortid
+  generate_uuid
   write_config
   finish_and_restart
   echo ""
-  echo "Old client link is now invalid. Any device using it must import the new link above."
+  echo "Old primary link is now invalid. Any device using it must import the new link above."
+  echo "Additional clients (see 'reality list-clients') are unaffected; use 'reality rotate-all' to revoke everything."
 }
 
 cmd_rotate_all() {
@@ -1331,9 +1428,34 @@ EOF
   systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || true
 }
 
+# Every port SSH may be reached on, comma-separated. Missing one means `ufw enable` locks
+# you out, so gather from several sources: sshd's effective config, ssh.socket (Ubuntu
+# socket activation, where `ss` shows "systemd" instead of sshd), live listeners, and the
+# port of the very session running this script.
+detect_ssh_ports() {
+  local ports="" p out
+  if command -v sshd >/dev/null 2>&1; then
+    out=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2}' || true)
+    ports+=" ${out}"
+  fi
+  out=$(systemctl show ssh.socket -p Listen --value 2>/dev/null | sed -nE 's/.*:([0-9]+) \(Stream\).*/\1/p' || true)
+  ports+=" ${out}"
+  out=$(ss -tlnp 2>/dev/null | awk '/sshd/ {n = split($4, a, ":"); print a[n]}' || true)
+  ports+=" ${out}"
+  if [[ -n "${SSH_CONNECTION:-}" ]]; then
+    out=$(awk '{print $4}' <<< "$SSH_CONNECTION")
+    ports+=" ${out}"
+  fi
+  out=""
+  for p in $(tr -s ' \n' '\n\n' <<< "$ports" | sort -un); do
+    if valid_port "$p"; then out+="${out:+,}${p}"; fi
+  done
+  echo "${out:-22}"
+}
+
 install_firewall() {
-  SSH_PORT=$(ss -tlnp 2>/dev/null | awk '/sshd/ {print $4}' | sed 's/.*://' | head -n1 || true)
-  SSH_PORT="${SSH_PORT:-22}"
+  local p
+  SSH_PORT=$(detect_ssh_ports)
 
   note_stale_ufw "SSH" "$SSH_PORT"
   note_stale_ufw "Xray REALITY" "$LISTEN_PORT"
@@ -1344,9 +1466,11 @@ install_firewall() {
   fi
   ufw default deny incoming
   ufw default allow outgoing
-  ufw allow "${SSH_PORT}"/tcp comment 'SSH' \
-    || die "Failed to add the UFW rule for SSH port ${SSH_PORT}. Not enabling the firewall." \
-           "Fix manually, then re-run: ufw allow ${SSH_PORT}/tcp && ufw --force enable"
+  for p in ${SSH_PORT//,/ }; do
+    ufw allow "${p}"/tcp comment 'SSH' \
+      || die "Failed to add the UFW rule for SSH port ${p}. Not enabling the firewall." \
+             "Fix manually, then re-run: ufw allow ${p}/tcp && ufw --force enable"
+  done
   ufw allow "${LISTEN_PORT}"/tcp comment 'Xray REALITY' \
     || die "Failed to add the UFW rule for Xray port ${LISTEN_PORT}. Not enabling the firewall."
   ufw --force enable
@@ -1355,17 +1479,24 @@ install_firewall() {
 }
 
 install_fail2ban() {
+  local backend=""
+  # Journal-only systems (e.g. minimal Debian 12, no rsyslog) have no auth.log for the default
+  # "auto" backend to tail, so the sshd jail never loads. Use the journal when it is usable.
+  if python3 -c 'import systemd.journal' >/dev/null 2>&1; then backend="backend = systemd"; fi
   atomic_write /etc/fail2ban/jail.d/sshd.local 644 <<EOF
 [sshd]
 enabled = true
 port = ${SSH_PORT}
+${backend}
 maxretry = 5
 bantime = 1h
 findtime = 10m
 EOF
   systemctl enable fail2ban
-  systemctl restart fail2ban
-  sleep 1
+  if [[ "$LAST_WRITE_CHANGED" -eq 1 ]] || ! systemctl is-active --quiet fail2ban; then
+    systemctl restart fail2ban
+    sleep 1
+  fi
   if ! systemctl is-active --quiet fail2ban; then
     warn "fail2ban did not come up; SSH brute-force protection is NOT active. Check: journalctl -u fail2ban -e"
   elif ! fail2ban-client status sshd >/dev/null 2>&1; then
@@ -1374,7 +1505,7 @@ EOF
 }
 
 install_kernel_and_logging() {
-  local cc iface qdisc
+  local cc iface qdisc sysctl_changed
 
   modprobe tcp_bbr 2>/dev/null || true
   atomic_write /etc/modules-load.d/bbr.conf 644 <<< "tcp_bbr"
@@ -1423,7 +1554,10 @@ fs.protected_symlinks = 1
 fs.protected_regular = 2
 fs.protected_fifos = 2
 EOF
-  sysctl --system >/dev/null 2>&1 || warn "sysctl reported errors for some keys (older kernel?). Check: sysctl --system"
+  sysctl_changed="$LAST_WRITE_CHANGED"
+  if [[ "$sysctl_changed" -eq 1 || "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" != "bbr" ]]; then
+    sysctl --system >/dev/null 2>&1 || warn "sysctl reported errors for some keys (older kernel?). Check: sysctl --system"
+  fi
 
   cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)
   if [[ "$cc" != "bbr" ]]; then
@@ -1433,7 +1567,8 @@ EOF
   iface=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}') || true
   if [[ -n "$iface" ]]; then
     qdisc=$(tc qdisc show dev "$iface" 2>/dev/null | awk '/root/ {print $2; exit}') || true
-    if [[ "$qdisc" != "fq" ]]; then
+    # A multi-queue NIC reports "mq" (per-queue children); replacing it with one fq would serialise traffic.
+    if [[ "$qdisc" != "fq" && "$qdisc" != "mq" ]]; then
       if tc qdisc replace dev "$iface" root fq 2>/dev/null; then
         ok "Applied fq qdisc live to ${iface} (was: ${qdisc:-unknown})."
       else
@@ -1454,7 +1589,7 @@ EOF
 [Journal]
 SystemMaxUse=200M
 EOF
-  systemctl restart systemd-journald
+  if [[ "$LAST_WRITE_CHANGED" -eq 1 ]]; then systemctl restart systemd-journald; fi
 
   atomic_write /etc/logrotate.d/xray 644 <<'EOF'
 /var/log/xray/error.log {
@@ -1564,7 +1699,7 @@ echo ""
 echo "  Run 'reality' for the management menu."
 EOF
 
-  if dpkg -l unattended-upgrades >/dev/null 2>&1; then
+  if pkg_installed unattended-upgrades; then
     atomic_write /etc/apt/apt.conf.d/51-xray-security-only 644 <<'EOF'
 Unattended-Upgrade::Allowed-Origins {
     "${distro_id}:${distro_codename}-security";
@@ -1576,7 +1711,9 @@ EOF
 }
 
 cmd_install() {
-  local disk_kb apt=(apt-get -o DPkg::Lock::Timeout=300) holder doh_bad="" host code
+  local disk_kb holder doh_bad="" host code pkg first_run=0 missing=()
+  local apt=(apt-get -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+  [[ -f "$STATE_FILE" ]] || first_run=1
 
   valid_port "$LISTEN_PORT" || die "LISTEN_PORT must be a number between 1 and 65535 (got: '${LISTEN_PORT}')."
   valid_fp "$FINGERPRINT"   || die "FINGERPRINT must be one of: ${FINGERPRINTS} (got: '${FINGERPRINT}')."
@@ -1588,15 +1725,28 @@ cmd_install() {
   fi
 
   step "1/10" "Preparing server (updates, cleanup, essential tools)"
-  export DEBIAN_FRONTEND=noninteractive
-  "${apt[@]}" update -y
-  "${apt[@]}" upgrade -y
-  "${apt[@]}" autoremove -y --purge
-  "${apt[@]}" autoclean -y
-  "${apt[@]}" install -y --no-install-recommends curl unzip jq openssl qrencode ufw fail2ban ca-certificates
-  if ! "${apt[@]}" install -y --no-install-recommends logrotate; then
-    echo "NOTE: logrotate was unavailable; Xray's error log won't be rotated until it's installed."
+  export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1
+  for pkg in curl unzip jq openssl qrencode ufw fail2ban ca-certificates; do
+    pkg_installed "$pkg" || missing+=("$pkg")
+  done
+  if (( first_run )) || [[ "${REALITY_APT_UPGRADE:-0}" == "1" ]]; then
+    "${apt[@]}" update -y
+    "${apt[@]}" upgrade -y
+    "${apt[@]}" autoremove -y --purge
+    "${apt[@]}" autoclean -y
+  elif (( ${#missing[@]} > 0 )); then
+    "${apt[@]}" update -y
+  else
+    ok "Required packages already present -- skipping apt update/upgrade (REALITY_APT_UPGRADE=1 forces it)."
   fi
+  if (( ${#missing[@]} > 0 )); then
+    "${apt[@]}" install -y --no-install-recommends "${missing[@]}"
+  fi
+  for pkg in logrotate python3-systemd; do
+    if ! pkg_installed "$pkg" && ! "${apt[@]}" install -y --no-install-recommends "$pkg"; then
+      echo "NOTE: ${pkg} was unavailable (logrotate: Xray's error log won't be rotated; python3-systemd: fail2ban reads log files instead of the journal)."
+    fi
+  done
   if [[ -f /var/run/reboot-required ]]; then
     echo "NOTE: A previous update marked this system as needing a reboot (the daily reboot timer will handle it)."
   fi
@@ -1943,7 +2093,13 @@ esac
 
 log_run_outcome() {
   local rc=$? outcome=success host payload
-  case "$CMD" in menu|uninstall|logs) return 0 ;; esac
+  case "$CMD" in
+    # Read-only or high-frequency commands stay out of the audit log: the MOTD runs `status` on
+    # every login and the watchdog runs `health-check` every 10 minutes (log only its failures).
+    menu|uninstall|logs|status|list-backups|send-alert) return 0 ;;
+    health-check) [[ "$rc" -ne 0 ]] || return 0 ;;
+    *) ;;
+  esac
   if [[ "$rc" -ne 0 ]]; then outcome="failed(exit ${rc})"; fi
   echo "$(date -Is) mode=${CMD} outcome=${outcome}" >> "$AUDIT_LOG" 2>/dev/null || true
   if [[ "$CMD" == install && -n "$ALERT_WEBHOOK" ]]; then
@@ -1958,7 +2114,7 @@ trap log_run_outcome EXIT
 
 exec 200>"$LOCK_FILE"
 case "$CMD" in
-  menu|logs) ;;
+  menu|logs|status|list-backups) ;;
   health-check) flock -w 30 200 || die "Another run is in progress (lock: ${LOCK_FILE})." ;;
   *) flock -n 200 || die "Another run is in progress (lock: ${LOCK_FILE})." \
                          "Wait for it to finish, or remove the lock if nothing is running: rm -f ${LOCK_FILE}" ;;
