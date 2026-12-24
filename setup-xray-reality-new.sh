@@ -68,6 +68,7 @@ EXTRA_CLIENTS=""
 SSH_PORT=""
 
 CONFIG_CHANGED=0
+LAST_BACKUP=""       # snapshot holding the pre-change config, used for rollback
 OVERRIDE_CONF_CHANGED=0
 LAST_WRITE_CHANGED=0   # set by atomic_write: 1 if the target's content actually changed
 
@@ -364,6 +365,7 @@ backup_current_state() {
   latest=$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort | tail -n1 || true)
   if [[ -n "$latest" ]] && backup_is_current "$latest"; then
     echo "Config and state already match the latest backup ($(basename "$latest")); not duplicating."
+    LAST_BACKUP="$latest"
     return 0
   fi
   base="${BACKUP_ROOT}/$(date +%Y%m%d-%H%M%S)"
@@ -375,6 +377,7 @@ backup_current_state() {
   if [[ -f "$STATE_FILE" ]]; then cp -a "$STATE_FILE" "$dir/state"; fi
   chmod 700 "$BACKUP_ROOT" "$dir"
   chmod 600 "$dir"/*
+  LAST_BACKUP="$dir"
   echo "Backed up previous config to: $dir"
   # Keep only the 15 most recent backups.
   find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d | sort | head -n -15 | xargs -r rm -rf
@@ -557,9 +560,10 @@ write_config() {
     CONFIG_CHANGED=1
     backup_current_state
   fi
+  # Set ownership before the swap so the live file is never unreadable by the service.
+  chown root:xray "$tmp" 2>/dev/null || true
+  chmod 640 "$tmp"
   mv -f "$tmp" "$CONFIG_FILE"
-  chown root:xray "$CONFIG_FILE" 2>/dev/null || true
-  chmod 640 "$CONFIG_FILE"
   record_config_checksum
 }
 
@@ -593,22 +597,57 @@ wait_for_listen() {
   return 1
 }
 
-# Unified service start/restart helper. Pass --enable during installs/config changes.
-service_action() {
-  local action="$1" enable="${2:-}" result
+# Start/restart and report success. Pass --enable during installs/config changes.
+try_service() {
+  local action="$1" enable="${2:-}"
   ensure_xray_log_permissions
   if [[ "$enable" == "--enable" ]]; then
     systemctl daemon-reload
     systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || true
   fi
-  systemctl "$action" "$SERVICE_NAME" || true
+  # Clears a "start-limit-hit" state, which would otherwise make systemd refuse the start.
+  systemctl reset-failed "$SERVICE_NAME" >/dev/null 2>&1 || true
+  systemctl "$action" "$SERVICE_NAME" || return 1
   wait_for_listen || true
-  if ! systemctl is-active --quiet "$SERVICE_NAME"; then
+  systemctl is-active --quiet "$SERVICE_NAME"
+}
+
+# Same, but exit with a diagnostic on failure.
+service_action() {
+  local result
+  if ! try_service "$@"; then
     result=$(systemctl show -p Result --value "$SERVICE_NAME" 2>/dev/null || echo unknown)
-    die "xray service failed to ${action} (result: ${result}). Check: journalctl -u xray -e"
+    die "xray service failed to $1 (result: ${result}). Check: journalctl -u xray -e"
   fi
   ok "xray service is active"
   verify_handshake
+}
+
+# Restart after a config change. If Xray won't come up, put the previous config and
+# state back so the server isn't left down. Returns 1 if the change did not apply.
+apply_restart() {
+  if try_service restart --enable; then
+    ok "xray service is active"
+    verify_handshake
+    return 0
+  fi
+  err "Xray did not start with the new settings. Check: journalctl -u xray -e"
+  if [[ -z "$LAST_BACKUP" || ! -f "${LAST_BACKUP}/config.json" || ! -f "${LAST_BACKUP}/state" ]]; then
+    err "No snapshot to roll back to."
+    return 1
+  fi
+  cp -a "${LAST_BACKUP}/config.json" "$CONFIG_FILE"
+  chown root:xray "$CONFIG_FILE" 2>/dev/null || true
+  chmod 640 "$CONFIG_FILE"
+  cp -a "${LAST_BACKUP}/state" "$STATE_FILE"
+  record_config_checksum
+  load_state
+  if try_service restart; then
+    warn "Rolled back to the previous settings; existing client links still work."
+  else
+    err "Rolled back, but Xray is still not running."
+  fi
+  return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -769,10 +808,11 @@ EOF
   fi
 }
 
+# The new client link is printed only once the server is actually running with it.
 finish_and_restart() {
   save_state
+  apply_restart || return 1
   output_client_info
-  service_action restart --enable
 }
 
 # ===========================================================================
@@ -928,7 +968,9 @@ cmd_uninstall() {
   if command -v ufw >/dev/null 2>&1; then
     rule_nums=$(ufw status numbered 2>/dev/null | grep 'Xray REALITY' | sed -E 's/^\[ *([0-9]+)\].*/\1/' | sort -rn || true)
     for rule in $rule_nums; do ufw --force delete "$rule" >/dev/null 2>&1 || true; done
-    ufw --force delete allow "${LISTEN_PORT}"/tcp >/dev/null 2>&1 || true
+    if [[ ",${SSH_PORT:-22}," != *",${LISTEN_PORT},"* ]]; then
+      ufw --force delete allow "${LISTEN_PORT}"/tcp >/dev/null 2>&1 || true
+    fi
     ufw reload >/dev/null 2>&1 || true
     ok "Removed the UFW rule(s) for the Xray port."
   fi
@@ -990,7 +1032,12 @@ cmd_restore() {
   fi
 
   step "restore" "Restoring from backup: ${ts}"
+  # Work from a private copy: the snapshot below prunes old backups and could delete this one.
+  local src
+  src=$(mktemp -d)
+  cp -a "${dir}/." "${src}/"
   backup_current_state
+  dir="$src"
   ensure_xray_config_permissions
 
   cp -a "${dir}/config.json" "$CONFIG_FILE"
@@ -1006,6 +1053,7 @@ cmd_restore() {
     ufw reload >/dev/null 2>&1 || true
   fi
 
+  rm -rf "$src"
   load_state
   validate_state
   service_action restart --enable
@@ -1081,8 +1129,9 @@ cmd_health_check() {
 
   if [[ -n "$issue" ]]; then
     logger -p daemon.warning "reality health-check: ${issue} -- attempting one restart" 2>/dev/null || true
+    systemctl reset-failed "$SERVICE_NAME" 2>/dev/null || true
     systemctl restart "$SERVICE_NAME" 2>/dev/null || true
-    sleep 2
+    wait_for_listen || true
     if ! systemctl is-active --quiet "$SERVICE_NAME" || ! port_listening "$LISTEN_PORT"; then still_bad=1; fi
     if [[ "$still_bad" -eq 1 ]]; then
       err "Health check failed and the self-heal restart did not resolve it: ${issue}"
@@ -1183,7 +1232,7 @@ cmd_add_client() {
   fi
   write_config
   save_state
-  service_action restart --enable
+  apply_restart || exit 1
 
   ip=$(get_public_ipv4 || get_public_ipv6 || echo "YOUR_SERVER_IP")
   echo ""
@@ -1216,7 +1265,7 @@ cmd_remove_client() {
   EXTRA_CLIENTS="$updated"
   write_config
   save_state
-  service_action restart --enable
+  apply_restart || exit 1
   ok "Client '${target}' removed and revoked."
 }
 
@@ -1251,7 +1300,7 @@ cmd_rotate_uuid() {
   backup_current_state
   generate_uuid
   write_config
-  finish_and_restart
+  finish_and_restart || exit 1
   echo ""
   echo "Old primary link is now invalid. Any device using it must import the new link above."
   echo "Additional clients (see 'reality list-clients') are unaffected; use 'reality rotate-all' to revoke everything."
@@ -1270,7 +1319,7 @@ cmd_rotate_all() {
   generate_uuid_and_shortid
   generate_reality_keypair
   write_config
-  finish_and_restart
+  finish_and_restart || exit 1
   echo ""
   echo "All previous client links are now permanently invalid."
 }
@@ -1296,7 +1345,7 @@ cmd_change_sni() {
   backup_current_state
   SNI_DOMAIN="$new"
   write_config
-  finish_and_restart
+  finish_and_restart || exit 1
   echo ""
   echo "Old client link is now invalid (REALITY serverName mismatch). Import the new link above."
 }
@@ -1340,7 +1389,12 @@ cmd_change_port() {
   fi
   LISTEN_PORT="$new"
   write_config
-  finish_and_restart
+  if ! finish_and_restart; then
+    if command -v ufw >/dev/null 2>&1 && [[ ",${SSH_PORT}," != *",${new},"* ]]; then
+      ufw --force delete allow "${new}"/tcp >/dev/null 2>&1 || true
+    fi
+    exit 1
+  fi
 
   if command -v ufw >/dev/null 2>&1; then
     ufw --force delete allow "${old}"/tcp >/dev/null 2>&1 || true
@@ -1536,6 +1590,8 @@ kernel.yama.ptrace_scope = 1
 # Throughput/latency tuning for a proxy
 net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_slow_start_after_idle = 0
+# Recover from paths that silently drop large packets (broken path-MTU discovery)
+net.ipv4.tcp_mtu_probing = 1
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 net.ipv4.tcp_rmem = 4096 87380 16777216
@@ -1616,6 +1672,11 @@ EOF
 }
 
 install_daily_reboot() {
+  # Respect an admin who turned the timer off: don't re-enable it on a re-run.
+  local keep_off=0
+  if [[ -f /etc/systemd/system/daily-reboot.timer ]] && ! systemctl is-enabled --quiet daily-reboot.timer 2>/dev/null; then
+    keep_off=1
+  fi
   atomic_write /etc/systemd/system/daily-reboot.service 644 <<'EOF'
 [Unit]
 Description=Daily scheduled reboot
@@ -1631,13 +1692,16 @@ Description=Daily reboot at 04:00
 [Timer]
 OnCalendar=*-*-* 04:00:00
 RandomizedDelaySec=1800
-Persistent=true
 
 [Install]
 WantedBy=timers.target
 EOF
   systemctl daemon-reload
-  systemctl enable --now daily-reboot.timer
+  if (( keep_off )); then
+    ok "Daily reboot timer is disabled -- leaving it off."
+  else
+    systemctl enable --now daily-reboot.timer
+  fi
 }
 
 install_shortcut() {
@@ -2115,9 +2179,7 @@ trap log_run_outcome EXIT
 exec 200>"$LOCK_FILE"
 case "$CMD" in
   menu|logs|status|list-backups) ;;
-  health-check) flock -w 30 200 || die "Another run is in progress (lock: ${LOCK_FILE})." ;;
-  *) flock -n 200 || die "Another run is in progress (lock: ${LOCK_FILE})." \
-                         "Wait for it to finish, or remove the lock if nothing is running: rm -f ${LOCK_FILE}" ;;
+  *) flock -w 45 200 || die "Another run is in progress (lock: ${LOCK_FILE})." "Wait for it to finish, then try again." ;;
 esac
 
 case "$CMD" in install|uninstall|send-alert|menu) ;; *)
